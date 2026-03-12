@@ -31,6 +31,27 @@
 - [ ] Handle stale kitty sockets
 - [ ] Validate saved state before restore (schema version, required fields)
 
+## Storage
+
+- [ ] Store all terminal session information in a SQLite database so that history is preserved, rather than overwriting a single JSON file each time
+
+## Modular Architecture
+
+- [ ] Restructure into composable layers so each component can be used independently:
+  - Claude save/restore (detect and resume Claude Code sessions)
+  - tmux save/restore (sessions, windows, panes, layouts, working directories)
+  - tmux + Claude save/restore (tmux with Claude session detection)
+  - kitty save/restore (kitty windows, workspace assignments, with tmux + Claude)
+- [ ] Each layer should work standalone or be composed with others
+
+## SSH Support
+
+- [ ] Expand SSH session handling beyond simple command replay
+- [ ] Save SSH connection details (host, port, user, identity file, proxy jumps)
+- [ ] Detect and restore SSH tunnels/port forwards
+- [ ] Handle SSH agent forwarding state
+- [ ] Support restoring nested tmux-over-SSH sessions
+
 ## Automation
 
 - [ ] Systemd timer or cron job for periodic auto-save
