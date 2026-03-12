@@ -1,0 +1,947 @@
+#!/usr/bin/env python3
+"""Save and restore kitty terminal sessions with tmux, workspace assignments, and running programs.
+
+Captures:
+  - Kitty windows and their GNOME workspace assignments
+  - tmux sessions, windows, panes, working directories
+  - Running programs (claude, ssh, mosh) for restoration
+  - Scrollback content for plain shell panes
+
+Requires:
+  - python3-gi (GObject Introspection)
+  - tmux
+  - kitty with remote control enabled (allow_remote_control socket-only)
+  - window-calls GNOME Shell extension
+
+Usage:
+  kitty-sessions save              # Snapshot current state
+  kitty-sessions restore           # Restore saved state
+  kitty-sessions restore --dry-run # Show what would be done
+"""
+
+import argparse
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+STATE_DIR = os.path.join(
+    os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+    "kitty-sessions",
+)
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+SCROLLBACK_DIR = os.path.join(STATE_DIR, "scrollback")
+
+CLAUDE_PROJECTS_DIR = os.path.expanduser("~/.claude/projects")
+
+# ---------------------------------------------------------------------------
+# D-Bus helpers (reused from chrome-workspaces)
+# ---------------------------------------------------------------------------
+DBUS_NAME = "org.gnome.Shell"
+DBUS_PATH = "/org/gnome/Shell/Extensions/Windows"
+DBUS_IFACE = "org.gnome.Shell.Extensions.Windows"
+
+
+def get_bus():
+    return Gio.bus_get_sync(Gio.BusType.SESSION)
+
+
+def dbus_list_windows(bus):
+    result = bus.call_sync(
+        DBUS_NAME,
+        DBUS_PATH,
+        DBUS_IFACE,
+        "List",
+        None,
+        GLib.VariantType.new("(s)"),
+        Gio.DBusCallFlags.NONE,
+        -1,
+        None,
+    )
+    return json.loads(result.get_child_value(0).get_string())
+
+
+def dbus_move_to_workspace(bus, winid, workspace):
+    bus.call_sync(
+        DBUS_NAME,
+        DBUS_PATH,
+        DBUS_IFACE,
+        "MoveToWorkspace",
+        GLib.Variant("(uu)", (winid, workspace)),
+        None,
+        Gio.DBusCallFlags.NONE,
+        -1,
+        None,
+    )
+
+
+def get_kitty_dbus_windows(bus):
+    """Get all kitty windows from D-Bus with workspace assignments."""
+    windows = dbus_list_windows(bus)
+    return [w for w in windows if w.get("wm_class") == "kitty"]
+
+
+# ---------------------------------------------------------------------------
+# Kitty remote control
+# ---------------------------------------------------------------------------
+def find_kitty_sockets():
+    """Find all kitty remote control sockets."""
+    uid = os.getuid()
+    return glob.glob(f"/run/user/{uid}/kitty-*")
+
+
+def kitty_ls(socket_path):
+    """Get kitty window/tab info via remote control."""
+    try:
+        result = subprocess.run(
+            ["kitty", "@", "--to", f"unix:{socket_path}", "ls"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            return json.loads(result.stdout)
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, FileNotFoundError):
+        pass
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Process tree walking via /proc
+# ---------------------------------------------------------------------------
+def get_children(pid):
+    """Get direct child PIDs of a process."""
+    try:
+        children_file = f"/proc/{pid}/task/{pid}/children"
+        with open(children_file) as f:
+            return [int(p) for p in f.read().split() if p.strip()]
+    except (FileNotFoundError, PermissionError, ValueError):
+        return []
+
+
+def get_cmdline(pid):
+    """Get command line of a process as a list of strings."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            data = f.read()
+        if not data:
+            return []
+        # cmdline is null-separated, with trailing null
+        parts = data.rstrip(b"\x00").split(b"\x00")
+        return [p.decode("utf-8", errors="replace") for p in parts]
+    except (FileNotFoundError, PermissionError):
+        return []
+
+
+def get_comm(pid):
+    """Get the short command name of a process."""
+    try:
+        with open(f"/proc/{pid}/comm") as f:
+            return f.read().strip()
+    except (FileNotFoundError, PermissionError):
+        return ""
+
+
+def find_foreground_process(pane_pid):
+    """Walk the process tree from a tmux pane's shell PID to find the foreground process.
+
+    Returns (pid, cmdline) of the deepest single-child descendant,
+    or the first interesting process found.
+    """
+    INTERESTING = {"claude", "ssh", "mosh", "mosh-client"}
+    current = pane_pid
+    visited = set()
+
+    while current not in visited:
+        visited.add(current)
+
+        # Check if the current process is already interesting
+        # (e.g., claude with multiple Node.js children - don't descend further)
+        comm = get_comm(current)
+        if comm in INTERESTING and current != pane_pid:
+            return current, get_cmdline(current)
+
+        children = get_children(current)
+        if not children:
+            break
+        # If there's exactly one child, follow it
+        if len(children) == 1:
+            current = children[0]
+            continue
+        # Multiple children: look for the most interesting one
+        for child in children:
+            child_comm = get_comm(child)
+            if child_comm in INTERESTING:
+                return child, get_cmdline(child)
+        # Fall back to first child
+        current = children[0]
+
+    return current, get_cmdline(current)
+
+
+def classify_process(pid, cmdline):
+    """Classify a foreground process into a type."""
+    if not cmdline:
+        return {"type": "shell"}
+
+    cmd_name = os.path.basename(cmdline[0])
+
+    if cmd_name == "claude":
+        return {"type": "claude", "full_command": cmdline}
+
+    if cmd_name == "ssh" or cmd_name.endswith("/ssh"):
+        return {"type": "ssh", "full_command": cmdline}
+
+    if cmd_name in ("mosh", "mosh-client") or "mosh" in cmd_name:
+        return {"type": "mosh", "full_command": cmdline}
+
+    # Check comm name too (cmdline[0] might be a full path)
+    comm = get_comm(pid)
+    if comm == "claude":
+        return {"type": "claude", "full_command": cmdline}
+    if comm == "ssh":
+        return {"type": "ssh", "full_command": cmdline}
+    if comm in ("mosh", "mosh-client"):
+        return {"type": "mosh", "full_command": cmdline}
+
+    return {"type": "shell"}
+
+
+# ---------------------------------------------------------------------------
+# Claude session ID detection
+# ---------------------------------------------------------------------------
+def encode_claude_project_dir(path):
+    """Encode a path the way claude does for project directories.
+
+    /home/tim/local/espcam -> -home-tim-local-espcam
+    """
+    # Replace / with - (leading slash becomes leading -)
+    return path.replace("/", "-")
+
+
+def find_claude_session_id(project_path):
+    """Find the active claude session ID for a project directory.
+
+    Looks at ~/.claude/projects/ENCODED_DIR/*.jsonl files,
+    excluding agent-*.jsonl, and finds recently modified ones.
+    """
+    encoded = encode_claude_project_dir(project_path)
+    project_dir = os.path.join(CLAUDE_PROJECTS_DIR, encoded)
+
+    if not os.path.isdir(project_dir):
+        return None
+
+    jsonl_files = []
+    try:
+        for f in os.listdir(project_dir):
+            if not f.endswith(".jsonl"):
+                continue
+            if f.startswith("agent-"):
+                continue
+            full_path = os.path.join(project_dir, f)
+            mtime = os.path.getmtime(full_path)
+            session_id = f[:-6]  # strip .jsonl
+            jsonl_files.append((session_id, mtime, full_path))
+    except OSError:
+        return None
+
+    if not jsonl_files:
+        return None
+
+    # Sort by modification time, most recent first
+    jsonl_files.sort(key=lambda x: x[1], reverse=True)
+
+    # Find files modified within the last 5 minutes
+    now = time.time()
+    recent = [(sid, mt) for sid, mt, _ in jsonl_files if now - mt < 300]
+
+    if len(recent) == 1:
+        return recent[0][0]
+    elif len(recent) > 1:
+        # Multiple recent files - return most recently modified
+        return recent[0][0]
+    else:
+        # No recent files - return most recently modified overall
+        # (session may have been idle)
+        return jsonl_files[0][0]
+
+
+# ---------------------------------------------------------------------------
+# tmux data collection
+# ---------------------------------------------------------------------------
+def get_tmux_sessions():
+    """Get list of tmux session names."""
+    try:
+        result = subprocess.run(
+            ["tmux", "list-sessions", "-F", "#{session_name}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            return [s.strip() for s in result.stdout.splitlines() if s.strip()]
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        pass
+    return []
+
+
+def get_tmux_windows(session):
+    """Get windows for a tmux session."""
+    try:
+        result = subprocess.run(
+            [
+                "tmux",
+                "list-windows",
+                "-t",
+                session,
+                "-F",
+                "#{window_index}|#{window_name}|#{window_layout}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            windows = []
+            for line in result.stdout.splitlines():
+                parts = line.split("|", 2)
+                if len(parts) == 3:
+                    windows.append(
+                        {
+                            "index": int(parts[0]),
+                            "name": parts[1],
+                            "layout": parts[2],
+                        }
+                    )
+            return windows
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        pass
+    return []
+
+
+def get_tmux_panes(session):
+    """Get all panes for a tmux session."""
+    try:
+        result = subprocess.run(
+            [
+                "tmux",
+                "list-panes",
+                "-s",
+                "-t",
+                session,
+                "-F",
+                "#{window_index}|#{pane_index}|#{pane_current_path}|#{pane_current_command}|#{pane_pid}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            panes = []
+            for line in result.stdout.splitlines():
+                parts = line.split("|", 4)
+                if len(parts) == 5:
+                    panes.append(
+                        {
+                            "window_index": int(parts[0]),
+                            "pane_index": int(parts[1]),
+                            "path": parts[2],
+                            "command": parts[3],
+                            "pid": int(parts[4]),
+                        }
+                    )
+            return panes
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        pass
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Scrollback capture
+# ---------------------------------------------------------------------------
+def capture_scrollback(session, window_index, pane_index, output_file):
+    """Capture scrollback from a tmux pane to a file."""
+    target = f"{session}:{window_index}.{pane_index}"
+    try:
+        result = subprocess.run(
+            ["tmux", "capture-pane", "-t", target, "-S", "-10000", "-p"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            with open(output_file, "w") as f:
+                f.write(result.stdout)
+            return True
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        pass
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Kitty-to-tmux matching
+# ---------------------------------------------------------------------------
+def find_tmux_session_for_kitty_window(kitty_window_info):
+    """Determine which tmux session a kitty window is attached to.
+
+    Inspects the foreground process group of the kitty window to find
+    a `tmux attach` or `tmux a` command.
+    """
+    # kitty_window_info has 'foreground_processes' with pid and cmdline
+    for proc in kitty_window_info.get("foreground_processes", []):
+        cmdline = proc.get("cmdline", [])
+        if not cmdline:
+            continue
+        cmd_name = os.path.basename(cmdline[0])
+        if cmd_name == "tmux":
+            # Look for attach/a -t SESSION patterns
+            for i, arg in enumerate(cmdline[1:], 1):
+                if arg in ("attach", "attach-session", "a"):
+                    # Look for -t flag
+                    for j in range(i + 1, len(cmdline)):
+                        if cmdline[j] == "-t" and j + 1 < len(cmdline):
+                            return cmdline[j + 1]
+                        if cmdline[j].startswith("-t"):
+                            # -tSESSION format
+                            return cmdline[j][2:]
+    return None
+
+
+def match_kitty_to_workspaces(kitty_windows_data, dbus_windows):
+    """Match kitty windows from `kitty @ ls` to D-Bus workspace info.
+
+    Returns list of dicts with kitty window info + workspace assignment.
+    """
+    results = []
+
+    for dbus_win in dbus_windows:
+        entry = {
+            "title": dbus_win.get("title", ""),
+            "workspace": dbus_win.get("workspace", 0),
+            "geometry": {
+                "x": dbus_win.get("x", 0),
+                "y": dbus_win.get("y", 0),
+                "width": dbus_win.get("width", 0),
+                "height": dbus_win.get("height", 0),
+            },
+            "tmux_session": None,
+        }
+        results.append(entry)
+
+    # Now try to match D-Bus windows to kitty @ ls data for tmux session info
+    if kitty_windows_data:
+        for kitty_os_window in kitty_windows_data:
+            title = kitty_os_window.get("title", "")
+            # Find matching D-Bus window by title
+            for result in results:
+                if result["title"] == title and result["tmux_session"] is None:
+                    # Look through tabs and windows for tmux session
+                    for tab in kitty_os_window.get("tabs", []):
+                        for win in tab.get("windows", []):
+                            session = find_tmux_session_for_kitty_window(win)
+                            if session:
+                                result["tmux_session"] = session
+                                break
+                        if result["tmux_session"]:
+                            break
+                    break
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Save command
+# ---------------------------------------------------------------------------
+def cmd_save(args):
+    print("Collecting state...")
+
+    # Step 1: Get D-Bus workspace info for kitty windows
+    try:
+        bus = get_bus()
+        dbus_kitty_windows = get_kitty_dbus_windows(bus)
+    except Exception as e:
+        print(f"  Warning: Could not get D-Bus window info: {e}", file=sys.stderr)
+        dbus_kitty_windows = []
+
+    if dbus_kitty_windows:
+        print(f"  Found {len(dbus_kitty_windows)} kitty window(s) via D-Bus")
+    else:
+        print("  No kitty windows found via D-Bus (is kitty running?)")
+
+    # Step 2: Get kitty remote control info
+    kitty_sockets = find_kitty_sockets()
+    kitty_ls_data = []
+    for sock in kitty_sockets:
+        data = kitty_ls(sock)
+        if data:
+            # kitty @ ls returns a list of OS windows
+            kitty_ls_data.extend(data)
+    if kitty_ls_data:
+        print(f"  Found {len(kitty_ls_data)} kitty OS window(s) via remote control")
+    else:
+        print(
+            "  No kitty remote control data (sockets not found or remote control not enabled)"
+        )
+
+    # Step 3: Match kitty windows to workspaces
+    kitty_windows = match_kitty_to_workspaces(kitty_ls_data, dbus_kitty_windows)
+
+    # Try to infer tmux sessions from D-Bus titles if remote control unavailable
+    # Kitty title often includes the tmux session name (e.g., "ha:bash")
+    for kw in kitty_windows:
+        if kw["tmux_session"] is None and ":" in kw["title"]:
+            # Title format is often "SESSION:WINDOW_NAME" or "SESSION:COMMAND"
+            candidate = kw["title"].split(":")[0].strip()
+            # Verify it's actually a tmux session
+            sessions = get_tmux_sessions()
+            if candidate in sessions:
+                kw["tmux_session"] = candidate
+
+    # Step 4: Collect tmux session state
+    sessions = get_tmux_sessions()
+    print(f"  Found {len(sessions)} tmux session(s): {', '.join(sessions)}")
+
+    # Prepare scrollback directory
+    os.makedirs(SCROLLBACK_DIR, exist_ok=True)
+    # Clean old scrollback files
+    for f in glob.glob(os.path.join(SCROLLBACK_DIR, "*.txt")):
+        os.remove(f)
+
+    tmux_sessions = {}
+    for session in sessions:
+        windows_data = get_tmux_windows(session)
+        panes_data = get_tmux_panes(session)
+
+        # Group panes by window
+        panes_by_window = {}
+        for pane in panes_data:
+            wi = pane["window_index"]
+            panes_by_window.setdefault(wi, []).append(pane)
+
+        windows = []
+        for win in windows_data:
+            wi = win["index"]
+            win_panes = panes_by_window.get(wi, [])
+
+            panes = []
+            for pane in win_panes:
+                # Step 5: Detect running programs
+                fg_pid, fg_cmdline = find_foreground_process(pane["pid"])
+                process_info = classify_process(fg_pid, fg_cmdline)
+
+                # Step 5b: Get claude session ID if applicable
+                if process_info["type"] == "claude":
+                    session_id = find_claude_session_id(pane["path"])
+                    if session_id:
+                        process_info["session_id"] = session_id
+                        process_info["resume_args"] = ["--resume", session_id]
+
+                # Step 6: Capture scrollback for non-claude panes
+                scrollback_file = None
+                if process_info["type"] == "shell":
+                    sb_filename = f"{session}_{wi}_{pane['pane_index']}.txt"
+                    sb_path = os.path.join(SCROLLBACK_DIR, sb_filename)
+                    if capture_scrollback(session, wi, pane["pane_index"], sb_path):
+                        scrollback_file = sb_filename
+
+                panes.append(
+                    {
+                        "index": pane["pane_index"],
+                        "path": pane["path"],
+                        "process": process_info,
+                        "scrollback_file": scrollback_file,
+                    }
+                )
+
+            windows.append(
+                {
+                    "index": wi,
+                    "name": win["name"],
+                    "layout": win["layout"],
+                    "panes": panes,
+                }
+            )
+
+        tmux_sessions[session] = {"windows": windows}
+
+    # Step 7: Write state file
+    state = {
+        "saved_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
+        "kitty_windows": kitty_windows,
+        "tmux_sessions": tmux_sessions,
+    }
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f, indent=2)
+
+    # Summary
+    total_panes = sum(
+        len(p)
+        for s in tmux_sessions.values()
+        for w in s["windows"]
+        for p in [w["panes"]]
+    )
+    total_windows = sum(len(s["windows"]) for s in tmux_sessions.values())
+    process_counts = {}
+    for s in tmux_sessions.values():
+        for w in s["windows"]:
+            for p in w["panes"]:
+                ptype = p["process"]["type"]
+                process_counts[ptype] = process_counts.get(ptype, 0) + 1
+
+    print(f"\nSaved state to {STATE_FILE}")
+    print(f"  {len(sessions)} tmux session(s), {total_windows} window(s), {total_panes} pane(s)")
+    print(f"  Process types: {', '.join(f'{k}={v}' for k, v in sorted(process_counts.items()))}")
+    print(f"  {len(kitty_windows)} kitty window(s) with workspace assignments")
+
+    for session_name, session_data in tmux_sessions.items():
+        print(f"\n  Session '{session_name}':")
+        for win in session_data["windows"]:
+            for pane in win["panes"]:
+                proc = pane["process"]
+                extra = ""
+                if proc["type"] == "claude" and "session_id" in proc:
+                    extra = f" (session: {proc['session_id'][:8]}...)"
+                elif proc["type"] in ("ssh", "mosh"):
+                    extra = f" ({' '.join(proc['full_command'])})"
+                elif pane["scrollback_file"]:
+                    extra = " (scrollback saved)"
+                print(
+                    f"    {win['index']}:{win['name']}.{pane['index']} "
+                    f"[{proc['type']}] {pane['path']}{extra}"
+                )
+
+
+# ---------------------------------------------------------------------------
+# Restore command
+# ---------------------------------------------------------------------------
+def cmd_restore(args):
+    if not os.path.exists(STATE_FILE):
+        print(f"No saved state found at {STATE_FILE}", file=sys.stderr)
+        print("Run 'kitty-sessions save' first.", file=sys.stderr)
+        sys.exit(1)
+
+    with open(STATE_FILE) as f:
+        state = json.load(f)
+
+    saved_at = state.get("saved_at", "unknown")
+    print(f"Restoring from state saved at {saved_at}")
+
+    dry_run = args.dry_run
+    if dry_run:
+        print("  (dry-run mode - no changes will be made)\n")
+
+    tmux_sessions = state.get("tmux_sessions", {})
+    kitty_windows = state.get("kitty_windows", [])
+
+    # Step 1: Check which tmux sessions already exist
+    existing_sessions = set(get_tmux_sessions())
+
+    # Step 2: Recreate tmux sessions
+    sessions_created = 0
+    sessions_skipped = 0
+
+    for session_name, session_data in tmux_sessions.items():
+        if session_name in existing_sessions:
+            print(f"  Session '{session_name}' already exists, skipping")
+            sessions_skipped += 1
+            continue
+
+        windows = session_data.get("windows", [])
+        if not windows:
+            print(f"  Session '{session_name}' has no windows, skipping")
+            continue
+
+        # Create session with first window
+        first_win = windows[0]
+        first_pane = first_win["panes"][0] if first_win["panes"] else None
+        first_path = first_pane["path"] if first_pane else os.path.expanduser("~")
+
+        # Determine startup command for first pane
+        first_cmd = _build_pane_startup_command(first_pane)
+
+        print(f"  Creating session '{session_name}' with {len(windows)} window(s):")
+
+        if dry_run:
+            print(f"    tmux new-session -d -s {session_name} -n {first_win['name']} -c {first_path}")
+            if first_cmd:
+                print(f"    tmux send-keys -t {session_name}:0 {first_cmd!r} Enter")
+        else:
+            _create_tmux_session(session_name, first_win["name"], first_path, first_cmd)
+
+        # Create remaining windows
+        for win in windows[1:]:
+            pane = win["panes"][0] if win["panes"] else None
+            path = pane["path"] if pane else os.path.expanduser("~")
+            pane_cmd = _build_pane_startup_command(pane)
+
+            if dry_run:
+                print(
+                    f"    tmux new-window -t {session_name}:{win['index']} "
+                    f"-n {win['name']} -c {path}"
+                )
+                if pane_cmd:
+                    print(
+                        f"    tmux send-keys -t {session_name}:{win['index']} "
+                        f"{pane_cmd!r} Enter"
+                    )
+            else:
+                _create_tmux_window(
+                    session_name, win["index"], win["name"], path, pane_cmd
+                )
+
+        # Print summary of what was restored
+        for win in windows:
+            for pane in win.get("panes", []):
+                proc = pane["process"]
+                extra = ""
+                if proc["type"] == "claude":
+                    if "session_id" in proc:
+                        extra = f" --resume {proc['session_id'][:8]}..."
+                    else:
+                        extra = " --continue"
+                elif proc["type"] in ("ssh", "mosh"):
+                    extra = f" ({' '.join(proc.get('full_command', []))})"
+                elif pane.get("scrollback_file"):
+                    extra = " (scrollback restored)"
+                print(
+                    f"    {win['index']}:{win['name']}.{pane['index']} "
+                    f"[{proc['type']}]{extra}"
+                )
+
+        sessions_created += 1
+
+    # Step 3: Launch kitty windows and assign workspaces
+    if kitty_windows and not dry_run:
+        print(f"\n  Launching kitty windows on workspaces...")
+        try:
+            bus = get_bus()
+        except Exception as e:
+            print(f"  Warning: Could not connect to D-Bus: {e}", file=sys.stderr)
+            bus = None
+
+        # Group kitty windows by tmux session
+        for kw in kitty_windows:
+            tmux_session = kw.get("tmux_session")
+            workspace = kw.get("workspace", 0)
+
+            if not tmux_session:
+                print(f"    Skipping kitty window '{kw['title']}' (no tmux session)")
+                continue
+
+            if tmux_session not in existing_sessions and tmux_session not in [
+                s for s in tmux_sessions
+            ]:
+                print(
+                    f"    Skipping kitty window for session '{tmux_session}' "
+                    f"(session not available)"
+                )
+                continue
+
+            print(
+                f"    Launching kitty for session '{tmux_session}' "
+                f"on workspace {workspace}"
+            )
+            _launch_kitty_on_workspace(bus, tmux_session, workspace, args)
+
+    elif kitty_windows and dry_run:
+        print(f"\n  Would launch kitty windows:")
+        for kw in kitty_windows:
+            tmux_session = kw.get("tmux_session")
+            workspace = kw.get("workspace", 0)
+            print(
+                f"    kitty --detach tmux attach -t {tmux_session} "
+                f"(workspace {workspace})"
+            )
+
+    print(
+        f"\nDone: {sessions_created} created, {sessions_skipped} skipped (already exist)"
+    )
+
+
+def _build_pane_startup_command(pane):
+    """Build the shell command to run in a restored pane."""
+    if pane is None:
+        return None
+
+    proc = pane["process"]
+    ptype = proc["type"]
+
+    if ptype == "claude":
+        if "session_id" in proc:
+            return f"claude --resume {proc['session_id']}"
+        return "claude --continue"
+
+    if ptype == "ssh":
+        cmd = proc.get("full_command", [])
+        if cmd:
+            return " ".join(cmd)
+        return None
+
+    if ptype == "mosh":
+        cmd = proc.get("full_command", [])
+        if cmd:
+            return " ".join(cmd)
+        return None
+
+    if ptype == "shell":
+        scrollback_file = pane.get("scrollback_file")
+        if scrollback_file:
+            sb_path = os.path.join(SCROLLBACK_DIR, scrollback_file)
+            if os.path.exists(sb_path):
+                # Cat scrollback then exec into interactive shell
+                return f"cat {sb_path}; exec bash -l"
+        return None
+
+    return None
+
+
+def _create_tmux_session(session_name, window_name, path, startup_cmd):
+    """Create a new tmux session."""
+    cmd = [
+        "tmux",
+        "new-session",
+        "-d",
+        "-s",
+        session_name,
+        "-n",
+        window_name,
+        "-c",
+        path,
+    ]
+    subprocess.run(cmd, capture_output=True, timeout=5)
+
+    if startup_cmd:
+        subprocess.run(
+            ["tmux", "send-keys", "-t", f"{session_name}:0", startup_cmd, "Enter"],
+            capture_output=True,
+            timeout=5,
+        )
+
+
+def _create_tmux_window(session_name, index, name, path, startup_cmd):
+    """Create a new window in an existing tmux session."""
+    cmd = [
+        "tmux",
+        "new-window",
+        "-t",
+        f"{session_name}:{index}",
+        "-n",
+        name,
+        "-c",
+        path,
+    ]
+    subprocess.run(cmd, capture_output=True, timeout=5)
+
+    if startup_cmd:
+        subprocess.run(
+            [
+                "tmux",
+                "send-keys",
+                "-t",
+                f"{session_name}:{index}",
+                startup_cmd,
+                "Enter",
+            ],
+            capture_output=True,
+            timeout=5,
+        )
+
+
+def _launch_kitty_on_workspace(bus, tmux_session, target_workspace, args):
+    """Launch a kitty window attached to a tmux session and move it to the right workspace."""
+    # Launch kitty detached
+    subprocess.Popen(
+        ["kitty", "--detach", "tmux", "attach", "-t", tmux_session],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    if bus is None:
+        return
+
+    # Poll for the new window to appear and move it
+    max_attempts = args.attempts
+    poll_interval = args.interval
+
+    for attempt in range(1, max_attempts + 1):
+        time.sleep(poll_interval)
+        try:
+            kitty_wins = get_kitty_dbus_windows(bus)
+            for w in kitty_wins:
+                title = w.get("title", "")
+                # Match by tmux session name in title
+                if tmux_session in title:
+                    current_ws = w.get("workspace", 0)
+                    if current_ws != target_workspace:
+                        dbus_move_to_workspace(bus, w["id"], target_workspace)
+                        print(
+                            f"      Moved to workspace {target_workspace} "
+                            f"(was {current_ws})"
+                        )
+                    else:
+                        print(f"      Already on workspace {target_workspace}")
+                    return
+        except Exception:
+            pass
+
+        if attempt < max_attempts:
+            pass  # silently retry
+
+    print(f"      Warning: Could not find/move kitty window for '{tmux_session}'")
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+def main():
+    parser = argparse.ArgumentParser(
+        description="Save and restore kitty terminal sessions"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("save", help="Save current session state")
+
+    restore_parser = sub.add_parser("restore", help="Restore saved session state")
+    restore_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show what would be done without executing",
+    )
+    restore_parser.add_argument(
+        "--attempts",
+        type=int,
+        default=10,
+        help="Polling attempts for workspace assignment (default: 10)",
+    )
+    restore_parser.add_argument(
+        "--interval",
+        type=float,
+        default=1.0,
+        help="Seconds between polling attempts (default: 1.0)",
+    )
+
+    args = parser.parse_args()
+
+    if args.command == "save":
+        cmd_save(args)
+    elif args.command == "restore":
+        cmd_restore(args)
+
+
+if __name__ == "__main__":
+    main()
