@@ -23,8 +23,11 @@ Two distinct gaps:
 2. **No end-to-end coverage at all.** Plan 02 deliberately mocks the
    tmux/kitty/claude boundary and scopes real integration out, because such tests
    would mutate the developer's running desktop. That objection vanishes on a
-   disposable CI runner under a virtual display — which is the *only* safe place
-   to exercise the real save → restore round trip.
+   disposable CI runner — which is the *only* safe place to exercise the real
+   save → restore round trip, **including GNOME workspace placement**. Rather than
+   a bare X server (which can't run the `window-calls` D-Bus path), the harness
+   stands up a real GNOME Shell session on Xvfb so the workspace half of the tool
+   — its whole reason for existing over plain tmux-resurrect — is verified too.
 
 ## 2. Scope
 
@@ -32,23 +35,24 @@ Two distinct gaps:
 - A GitHub Actions workflow that installs system + Python dependencies and runs
   the `pytest` suite (unit + mocked integration) on every push and pull request.
 - A self-contained, destructive end-to-end integration test, runnable on a GitHub
-  Actions Ubuntu runner under **Xvfb**, that:
-  - launches **multiple kitty windows**,
+  Actions Ubuntu runner inside **a real GNOME Shell session running on Xvfb**
+  (X11 mode, with the `window-calls` extension installed and enabled), that:
+  - launches **multiple kitty windows** placed on **different GNOME workspaces**,
   - each running **nested tmux** containing **ssh** (to localhost) and **claude**
     (stubbed) panes,
   - runs `kitty-sessions save`,
-  - tears the whole environment down (kill kitty + tmux + sshd),
+  - tears the terminal environment down (kill kitty + tmux + sshd) while leaving
+    the GNOME session + session D-Bus bus running,
   - runs `kitty-sessions restore`,
   - and verifies the restored kitty windows / tmux sessions / windows / panes /
-    working directories / running programs match the pre-save snapshot.
+    working directories / running programs **and their GNOME workspace
+    assignments** match the pre-save snapshot.
 
 **Out of scope:**
-- **GNOME workspace placement.** The workspace half of the tool relies on GNOME
-  Shell + the `window-calls` extension, not just an X server. Bare Xvfb has no
-  GNOME Shell, so workspace assignment cannot be exercised here — see §6. The
-  integration test asserts the *terminal/program* round trip; workspace placement
-  is verified separately (mocked D-Bus, or a dedicated GNOME-in-CI harness) or
-  remains exercise-only.
+- **Wayland.** GNOME Shell must run in **X11 mode** to live on Xvfb; the
+  Wayland session path is not exercised. (The tool's D-Bus interface is
+  display-server-agnostic, so this is a harness limitation, not a coverage gap in
+  the workspace logic itself.)
 - Real Anthropic `claude` CLI invocation (needs auth + network + cost) — a stub
   stands in; see §3.
 - Multi-OS / multi-Python-version matrix (revisit once the suite is stable).
@@ -83,12 +87,17 @@ Runs only when an opt-in marker / env var is set (e.g. `KS_E2E=1`), so it never
 fires during a developer's normal `pytest` on their live desktop — it is
 destructive by design and meant for the CI runner.
 
-Environment brought up inside the test (or a shell harness it drives):
+Environment brought up inside the test (or a shell harness it drives). The order
+matters: the virtual display and the GNOME session must come up first so kitty
+windows have a real compositor to be placed by.
 
 | Component | How |
 |---|---|
-| Virtual display | `Xvfb :99` + `DISPLAY=:99` (or the `GabrielBB/xvfb-action` wrapper) |
-| kitty | apt install; config with `allow_remote_control socket-only` + `listen_on unix:/tmp/ks-e2e/kitty-{kitty_pid}`; launch ≥2 windows via `kitty -o ... --detach` |
+| Virtual display | `Xvfb :99 -screen 0 1920x1080x24` + `DISPLAY=:99`. Give it enough virtual resolution to hold windows across multiple workspaces. |
+| Session bus | `dbus-run-session` (or a started `dbus-daemon --session`) wraps the whole harness so the GNOME session and the tool share one session bus. |
+| GNOME session | a real `gnome-shell` in **X11 mode** on the Xvfb display (the project's D-Bus workspace path needs GNOME Shell, not just an X server). Configure ≥4 fixed workspaces (`org.gnome.mutter dynamic-workspaces false` + `org.gnome.desktop.wm.preferences num-workspaces`). Wait on the `org.gnome.Shell` bus name before proceeding. |
+| window-calls extension | install into `~/.local/share/gnome-shell/extensions/`, enable via `gnome-extensions enable`, then wait until `org.gnome.Shell.Extensions.Windows` answers `List()` — this is the exact interface the tool drives. |
+| kitty | apt install; config with `allow_remote_control socket-only` + `listen_on unix:/tmp/ks-e2e/kitty-{kitty_pid}`; launch ≥2 windows via `kitty -o ... --detach`, then move each to a known workspace via the same D-Bus `MoveToWorkspace` the tool uses (establishes the pre-save ground truth). |
 | tmux | isolate on a dedicated socket (`tmux -L ks-e2e`) so it never touches a real session; create known sessions/windows/panes with deterministic cwds |
 | ssh | `apt install openssh-server`; generate a throwaway keypair; add to `authorized_keys`; run `sshd` on a high port; open `ssh -p PORT localhost` inside a tmux pane |
 | nested tmux | inside the ssh pane, start an inner `tmux` — exercises the tmux-over-ssh case (currently invisible to the outer save; see §6) |
@@ -102,6 +111,8 @@ against the live state **after** restore:
 - claude panes restore with the **same** session UUID (`claude --resume <uuid>`);
 - ssh panes replay the saved command and reconnect;
 - shell panes restore their scrollback content;
+- **each restored kitty window lands on the same GNOME workspace it was saved
+  from** (queried back via the `window-calls` `List()` D-Bus call);
 - (once Plan 06 lands) multi-pane windows restore all panes with the saved layout.
 
 ### 3c. Test data / determinism
@@ -116,11 +127,12 @@ assumptions.
 ### Continuous Integration
 - [ ] Add `.github/workflows/ci.yml` running the `pytest` suite on push + PR, with system deps (`python3-gi`, `gir1.2-glib-2.0`, `tmux`) installed
 - [ ] Decide + document the CI interpreter strategy (system `python3` vs optional-`gi`), consistent with Plan 02 §3
-- [ ] Build the self-contained Xvfb end-to-end harness (kitty ×N + nested tmux + ssh-to-localhost + claude stub)
+- [ ] Build the GNOME-on-Xvfb session harness: `Xvfb` + `dbus-run-session` + `gnome-shell` (X11) with fixed workspaces, install + enable the `window-calls` extension, and a readiness gate that waits until `org.gnome.Shell.Extensions.Windows.List()` answers
+- [ ] Build the self-contained end-to-end terminal harness on top of it (kitty ×N placed on distinct workspaces + nested tmux + ssh-to-localhost + claude stub)
 - [ ] Write the `claude` stub (writes a resolvable `*.jsonl`, blocks as a live process, honours `--resume <uuid>`)
-- [ ] Implement the save → teardown → restore → verify round-trip assertions
+- [ ] Implement the save → teardown → restore → verify round-trip assertions, **including workspace placement** (query `List()` and compare each window's workspace to the saved value)
 - [ ] Gate the e2e test behind an opt-in marker/env var so it only runs in CI, never on a developer's live desktop
-- [ ] Add a separate CI job (or matrix entry) that runs the e2e test under Xvfb
+- [ ] Add a separate CI job (or matrix entry) that runs the e2e test inside the GNOME-on-Xvfb session
 
 ## 5. Dependencies
 
@@ -130,18 +142,28 @@ assumptions.
 - **Plan 06 (soft).** The multi-pane / layout restore assertions in the e2e test
   only become meaningful once Plan 06 makes `restore` recreate all panes.
 - **Host (CI):** Ubuntu runner with `kitty`, `tmux`, `openssh-server`, `xvfb`,
-  `python3-gi`.
+  `python3-gi`, plus the GNOME session pieces: `gnome-shell`, `gnome-session`,
+  `dbus-x11`/`dbus-run-session`, `gnome-shell-extensions` (+ `gnome-extensions`
+  CLI), and the `window-calls` extension fetched and installed.
 
 ## 6. Open design questions
 
-- **GNOME workspace placement in CI.** Bare Xvfb gives no GNOME Shell, so the
-  D-Bus `window-calls` path can't run. Options: (a) leave workspace placement
-  exercise-only and assert just the terminal/program round trip; (b) stand up a
-  headless GNOME Shell session in CI (heavy, historically flaky); (c) provide a
-  mock D-Bus service implementing the `org.gnome.Shell.Extensions.Windows`
-  interface and assert the tool *calls* `MoveToWorkspace` correctly without a
-  real compositor. (c) is the most promising and dovetails with Plan 06's
-  "graceful degradation when D-Bus is unavailable" work.
+- **GNOME workspace placement in CI — DECIDED (2026-06-02).** Run a real
+  GNOME Shell session on Xvfb (option (b) from the earlier draft) rather than a
+  bare X server or a mocked D-Bus service. Rationale: workspace placement is the
+  tool's distinguishing feature over plain tmux-resurrect, so the e2e test must
+  exercise the genuine `window-calls` `MoveToWorkspace`/`List` path end to end,
+  not a stand-in. The residual sub-questions this opens:
+  - **GNOME version / launch mechanism.** Which Ubuntu-runner GNOME, and
+    `gnome-shell --x11` vs a full `gnome-session` under `dbus-run-session`?
+    Newer GNOME makes the X11 session awkward; pin a known-good runner image or a
+    container (e.g. a GNOME-on-X11 docker image) if the bare runner fights back.
+  - **Readiness, not sleeps.** Gate every step on an observable condition
+    (`org.gnome.Shell` bus name present; extension `List()` answering; kitty
+    window visible in `List()`) — never fixed delays — or the job will flake.
+  - **Extension provenance.** Vendor a pinned copy of `window-calls` in the repo
+    vs fetching at CI time; vendoring is reproducible and avoids a network/EGO
+    dependency in the test.
 - **Nested tmux-over-ssh.** Session 1 noted the inner tmux is invisible to the
   outer save. Should the e2e test assert the *current* (lossy) behaviour as a
   documented limitation, or is restoring nested tmux in scope for Plan 05 (SSH
@@ -157,9 +179,11 @@ assumptions.
 
 - A green GitHub Actions run on push/PR that installs dependencies and runs the
   full `pytest` unit + mocked-integration suite.
-- A CI job that brings up Xvfb, launches multiple kitty windows with nested
-  tmux + ssh + stubbed claude, performs a real save → teardown → restore, and
-  asserts the restored terminal/program state matches the pre-save snapshot.
+- A CI job that brings up a real GNOME Shell session on Xvfb with the
+  `window-calls` extension live, launches multiple kitty windows on distinct
+  workspaces with nested tmux + ssh + stubbed claude, performs a real
+  save → teardown → restore, and asserts the restored terminal/program state
+  **and each window's GNOME workspace assignment** match the pre-save snapshot.
 - The e2e test is opt-in (does not run during a plain local `pytest`).
-- The status of GNOME workspace placement under CI is explicitly resolved (one of
-  the §6 options chosen and documented), not silently assumed covered.
+- The harness gates on observable readiness conditions (bus names, `List()`
+  responses), not fixed sleeps, so the workspace assertions are reliable.

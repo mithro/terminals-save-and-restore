@@ -15,7 +15,7 @@ Each plan focuses on one coherent body of work. Plans cite the specific [`TODO.m
 | 5 | [SSH deep support](05-ssh-deep-support.md) | Pending | independent — easier after 3 (modular SSH layer) |
 | 6 | [Restore completeness and reliability](06-restore-and-reliability.md) | Pending | partially blocked on 4 (schema validation tied to SQLite migration) |
 | 7 | [Automation (auto-save, save-on-shutdown, rotation)](07-automation.md) | Pending | needs 4 (rotation only makes sense with history-aware storage) |
-| 8 | [Continuous integration (CI + Xvfb e2e test)](08-continuous-integration.md) | Pending | needs 2 (a test suite to run); e2e assertions soft-depend on 6 |
+| 8 | [Continuous integration (CI + GNOME-on-Xvfb e2e test)](08-continuous-integration.md) | Pending | needs 2 (a test suite to run); e2e assertions soft-depend on 6 |
 
 ## How the plans map to TODO.md sections
 
