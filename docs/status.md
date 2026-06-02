@@ -11,7 +11,7 @@ For the underlying narrative, see [`docs/sessions/`](sessions/). For the forward
 ## TL;DR
 
 - **v1 design (Plan 01) is shipped and works** for the common case (single-pane tmux windows, claude/ssh/mosh detection, scrollback for shells, GNOME workspace placement).
-- **Nothing has changed in the source tree since 2026-03-13** (publication day). `git log` still shows the same 5 commits + `v0.0` tag from session 3.
+- **The tool (`kitty-sessions`) has not changed since 2026-02-18.** It was last touched in git by commit `34634b5` (session 3). Every commit since then has only added this `docs/` tree — no source changes.
 - **All seven forward-looking plans (02–07) are pending.** No work has begun on packaging, testing, modular layers, SQLite, SSH expansion, restore-completeness, or automation.
 - **One known correctness gap that bites today:** restore is first-pane-only — splits silently disappear. (Plan 06.)
 - **One known operational gap that bites today:** there is **no auto-save**, so any unsaved state vanishes on a crash. (Plan 07, blocked on Plan 04.)
@@ -19,10 +19,13 @@ For the underlying narrative, see [`docs/sessions/`](sessions/). For the forward
 
 ---
 
-## Repository state (verified 2026-04-27)
+## Repository state (verified 2026-06-02)
 
 ```
 $ git log --oneline
+565b3c6 Add status.md comparing the planned scope to the current source tree
+c6c3348 Add planning documents for the original design and roadmap items
+bbf332b Add comprehensive summaries of the three prior development sessions
 6ad8d11 Add TODO items for SQLite storage, modular architecture, and SSH support
 0f59e7a Add TODO.md with identified gaps
 34634b5 Add existing kitty-sessions script
@@ -30,15 +33,15 @@ f8b291b Add .gitignore for Python project
 dac7702 Initial commit with README and Apache 2.0 license
 
 $ git describe --tags
-v0.0-4-g6ad8d11
+v0.0-7-g565b3c6
 
 $ ls
-LICENSE  README.md  TODO.md  kitty-sessions  .gitignore  .git/  .claude/
+LICENSE  README.md  TODO.md  kitty-sessions  docs/  .gitignore  .git/  .claude/
 ```
 
-The five commits and the `v0.0` tag all date from session 3 (2026-03-13). No further commits have been made; the repo is exactly the state the publication session left it in.
+Eight commits exist. The first five (`dac7702`..`6ad8d11`) plus the `v0.0` tag date from session 3 (2026-03-13). The three most recent (`bbf332b`, `c6c3348`, `565b3c6`) added this `docs/` tree afterwards. The correction that updates *this* file is not yet reflected in the log above. **Crucially, none of these commits changed the tool** — `git log -- kitty-sessions` ends at `34634b5`.
 
-`kitty-sessions`: 947 lines, 31 896 bytes, mode 0755, mtime 2026-02-18 19:59 (untouched since session 2).
+`kitty-sessions`: 947 lines, 31 896 bytes, mode 0755, mtime 2026-02-18 22:29 (+10:30) = 11:59 UTC (untouched since session 2).
 
 ---
 
@@ -91,7 +94,7 @@ The current [TODO.md](../TODO.md) has 26 unchecked items across 8 sections. Stat
 | Item | Status | Evidence |
 |---|---|---|
 | Handle kitty windows not matched to any tmux session | ⏳ | These get `tmux_session=None`; restore ignores them. |
-| Better error handling when D-Bus is unavailable | ⏳ | `get_bus()` raises bare exceptions; caller has no graceful degradation. |
+| Better error handling when D-Bus is unavailable | ⏳ | Top-level `get_bus()` failures *are* caught (`cmd_save` 472–477 → `[]`; `cmd_restore` 731–735 → `bus=None`). The gap is narrower: `get_kitty_dbus_windows`/`dbus_move_to_workspace` can still throw mid-poll, and there is no saved-state schema validation. |
 | Handle stale kitty sockets | ⏳ | `find_kitty_sockets()` returns whatever's in `/run/user/$UID/`; no liveness check. |
 | Validate saved state before restore | ⏳ | No schema-version field; no required-key check. |
 
@@ -147,7 +150,7 @@ These are *known* defects in the v1 implementation, not just unmet plans.
 | No auto-save → state can be hours stale at crash time | High | 07 | Manual saves only. Plan 01 specified the 2-min timer; never written. |
 | Live restore has never been exercised | High | 02 + 06 | All session-2 verification was via `--dry-run`. Real-world behaviour is unverified. |
 | Two-claudes-in-one-cwd → wrong UUID resolved | Medium | 06 | Mtime heuristic; no tie-breaker. |
-| D-Bus failures abort the whole save | Medium | 06 | No graceful degradation for non-GNOME / Wayland-only / headless. |
+| D-Bus errors mid-poll are swallowed; no schema validation | Medium | 06 | Top-level D-Bus failure degrades gracefully (save → no kitty windows; restore → skip workspace moves). The real gaps: a throw inside the restore poll loop is silently retried away, and restore never validates the loaded `state.json`. |
 | `state.json` overwrite → no history | Medium | 04 | An accidental save after a crash will erase the snapshot you wanted to recover from. |
 | Window geometry captured but not applied | Low | 06 | Workspace placement works; size/position are whatever the WM hands out. |
 | Stale kitty sockets cause `kitty @ ls` errors | Low | 06 | Crashed kitties leave sockets behind. |
