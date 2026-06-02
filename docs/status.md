@@ -56,7 +56,7 @@ The log block above is the publication-era snapshot (8 commits through `565b3c6`
 | 05 | [SSH deep support](plans/05-ssh-deep-support.md) | ⏳ **Pending** | Today's SSH support is raw-argv replay only. | Easier after Plan 03 lands a dedicated SSH layer. |
 | 06 | [Restore and reliability](plans/06-restore-and-reliability.md) | ⏳ **Pending** | Today's restore is first-pane-only and has limited error handling. | Soft dependencies on Plans 02 and 04. |
 | 07 | [Automation](plans/07-automation.md) | ⏳ **Pending** | No systemd units, no auto-save, no rotation. | **Hard** dependency on Plan 04 — without history, an auto-save timer would over-write the only good snapshot. |
-| 08 | [Continuous integration](plans/08-continuous-integration.md) | ⏳ **Pending** | Nothing — no `.github/workflows/`. | Needs Plan 02 (a suite to run); GNOME-on-Xvfb e2e assertions soft-depend on Plan 06. |
+| 08 | [Continuous integration](plans/08-continuous-integration.md) | ⏳ **Pending** | Nothing — no `.github/workflows/`. | Needs Plan 02 (a suite to run); headless-GNOME (Wayland) e2e assertions soft-depend on Plan 06. |
 
 ---
 
@@ -129,7 +129,7 @@ The current [TODO.md](../TODO.md) has 26 unchecked items across 8 sections. Stat
 | Item | Status | Evidence |
 |---|---|---|
 | GitHub Actions to run the test suite on push/PR | ⏳ | No `.github/workflows/` directory; the suite it would run does not exist yet (Plan 02). |
-| Self-contained GNOME-on-Xvfb e2e test (kitty ×N on distinct workspaces + nested tmux + ssh + claude stub, save→restore incl. workspace placement) | ⏳ | No `tests/e2e/`; designed in Plan 08 §3b. |
+| Self-contained headless-GNOME (Wayland) e2e test (kitty ×N on distinct workspaces + nested tmux + ssh + claude stub, save→restore incl. workspace placement) | ⏳ | No `tests/e2e/`; designed in Plan 08 §3b. |
 
 ---
 
