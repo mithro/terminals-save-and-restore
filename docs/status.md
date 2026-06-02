@@ -1,6 +1,6 @@
 # Status — Planned vs. Current
 
-**As of:** 2026-04-27 (4 months after the original design session, ~6 weeks after publication).
+**As of:** 2026-06-02 (first post-publication source change landed — a `save` correctness fix; see TL;DR).
 
 This document is the single-page answer to *"what's actually done vs. what was planned?"*. Use it to triage what to pick up next.
 
@@ -11,9 +11,9 @@ For the underlying narrative, see [`docs/sessions/`](sessions/). For the forward
 ## TL;DR
 
 - **v1 design (Plan 01) is shipped and works** for the common case (single-pane tmux windows, claude/ssh/mosh detection, scrollback for shells, GNOME workspace placement).
-- **The tool (`kitty-sessions`) has not changed since 2026-02-18.** It was last touched in git by commit `34634b5` (session 3). Every commit since then has only added this `docs/` tree — no source changes.
-- **All seven forward-looking plans (02–07) are pending.** No work has begun on packaging, testing, modular layers, SQLite, SSH expansion, restore-completeness, or automation.
-- **One known correctness gap that bites today:** restore is first-pane-only — splits silently disappear. (Plan 06.)
+- **The tool changed for the first time since publication on 2026-06-02** (commit `0cd5aa5`): `save` was silently dropping panes in grouped sessions — it used one session-wide `tmux list-panes -s` and trusted it to enumerate every window, but `-s` omitted some windows (10 of 13 panes captured against a live layout), saving those windows with zero panes and losing their cwd/process/scrollback. Now fixed: panes are queried per-window, driven by the authoritative window list. Verified 13/13 panes against `list-panes -a`, and a 3-pane split window captured all 3.
+- **All seven forward-looking plans (02–07) are pending.** No work has begun on packaging, testing, modular layers, SQLite, SSH expansion, restore-completeness, or automation. (The `save` fix above is an out-of-band bug fix, not a plan.)
+- **One known correctness gap that bites today:** restore is first-pane-only — even though `save` now captures every pane, `restore` still recreates only the first pane per window and never applies the saved layout, so splits reappear collapsed. (Plan 06.)
 - **One known operational gap that bites today:** there is **no auto-save**, so any unsaved state vanishes on a crash. (Plan 07, blocked on Plan 04.)
 - **One known testing gap that hides bugs:** `restore` has *never* been run end-to-end without `--dry-run`. (Plan 02 / Plan 06.)
 
@@ -39,9 +39,9 @@ $ ls
 LICENSE  README.md  TODO.md  kitty-sessions  docs/  .gitignore  .git/  .claude/
 ```
 
-Eight commits exist. The first five (`dac7702`..`6ad8d11`) plus the `v0.0` tag date from session 3 (2026-03-13). The three most recent (`bbf332b`, `c6c3348`, `565b3c6`) added this `docs/` tree afterwards. The correction that updates *this* file is not yet reflected in the log above. **Crucially, none of these commits changed the tool** — `git log -- kitty-sessions` ends at `34634b5`.
+The log block above is the publication-era snapshot (8 commits through `565b3c6`). Since then, two more commits landed on 2026-06-02 and are **not** shown above: `d683ba1` (this status.md correction) and `0cd5aa5` (the `save` pane-capture fix). The first five commits plus the `v0.0` tag date from session 3 (2026-03-13); the `docs/` tree was added in `bbf332b`/`c6c3348`/`565b3c6`.
 
-`kitty-sessions`: 947 lines, 31 896 bytes, mode 0755, mtime 2026-02-18 22:29 (+10:30) = 11:59 UTC (untouched since session 2).
+**The tool's source history is now: `34634b5` (publication) → `0cd5aa5` (save pane-capture fix, 2026-06-02).** Up to `0cd5aa5` it was untouched since session 2; that commit is the first functional change. Run `git log -- kitty-sessions` for the current truth.
 
 ---
 
