@@ -57,3 +57,8 @@
 - [ ] Systemd timer or cron job for periodic auto-save
 - [ ] Save on shutdown/logout hook
 - [ ] Backup rotation for saved states
+
+## Continuous Integration
+
+- [ ] Set up GitHub Actions to run the test suite on every push and pull request (install system deps incl. `python3-gi` and `tmux`, `pip install -e .`, run `pytest`). See [Plan 08](docs/plans/08-continuous-integration.md).
+- [ ] Build a full self-contained end-to-end integration test that runs on GitHub Actions under Xvfb: launch multiple kitty windows, each running nested tmux with ssh and claude (stubbed) sessions, run `save`, tear the environment down, run `restore`, and verify the restored kitty/tmux/pane/program state matches the pre-save snapshot. See [Plan 08](docs/plans/08-continuous-integration.md).
